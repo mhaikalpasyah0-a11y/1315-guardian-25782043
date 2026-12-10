@@ -1,0 +1,77 @@
+---
+- name: Golden state - ROUTER
+  hosts: routers
+  gather_facts: false
+  vars_files:
+    - desired_state.yaml
+  vars:
+    lb: "{{ router_policy.loopback }}"
+  tasks:
+    - name: GS-01 Hostname
+      cisco.ios.ios_config:
+        lines:
+          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
+      notify: Save Running Config
+
+    - name: GS-02 Syslog server (short form)
+      cisco.ios.ios_config:
+        lines:
+          - "logging host {{ syslog_server }}"
+      notify: Save Running Config
+
+
+    - name: GS-03 Loopback up + description
+      cisco.ios.ios_interfaces:
+        config:
+          - name: "{{ lb.name }}"
+            description: "{{ lb.description }}"
+            enabled: true
+        state: merged
+      notify: Save Running Config
+
+
+    - name: GS-03 Loopback IP
+      cisco.ios.ios_config:
+        parents: "interface {{ lb.name }}"
+        lines:
+          - "ip address {{ lb.ip }} {{ lb.mask }}"
+      notify: Save Running Config
+
+
+  handlers:
+    - name: Save Running Config
+      cisco.ios.ios_config:
+        save_when: always
+
+
+- name: Golden state - SWITCH
+  hosts: switches
+  gather_facts: false
+  vars_files:
+    - desired_state.yaml
+  vars:
+    vlan: "{{ switch_policy.critical_vlan }}"
+  tasks:
+    - name: GS-01 Hostname
+      cisco.ios.ios_config:
+        lines:
+          - "hostname {{ inventory_hostname }}-{{ npm_xyz }}"
+      notify: Save Running Config
+
+    - name: GS-02 Syslog server (short form)
+      cisco.ios.ios_config:
+        lines:
+          - "logging host {{ syslog_server }}"
+      notify: Save Running Config
+
+    - name: GS-04 Critical VLAN
+      cisco.ios.ios_config:
+        parents: "vlan {{ vlan.id }}"
+        lines:
+          - "name {{ vlan.name }}"
+      notify: Save Running Config
+
+  handlers:
+    - name: Save Running Config
+      cisco.ios.ios_config:
+        save_when: always

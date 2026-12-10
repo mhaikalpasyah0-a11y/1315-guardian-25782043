@@ -1,0 +1,5 @@
+inventory.yaml
+*.log
+monitoring_log_*.csv
+incident_report_*.md
+__pycache__/
