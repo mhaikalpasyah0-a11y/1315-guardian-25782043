@@ -3,6 +3,7 @@
 import csv
 import os
 import re
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -171,27 +172,66 @@ def flatten(results, policy):
     return rows
 
 
+def run_ansible(hosts):
+    """jalankan playbook hanya untuk perangkat yang drift"""
+    cmd = ["ansible-playbook", "-i", INVENTORY, PLAYBOOK, "--limit", ",".join(hosts)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return cmd, -1, "TIMEOUT after 300s"
+    except FileNotFoundError:
+        return cmd, -1, "ansible-playbook not found"
+    if "PLAY RECAP" in p.stdout:
+        recap = "PLAY RECAP" + p.stdout.split("PLAY RECAP")[-1]
+    else:
+        recap = "\n".join((p.stdout + p.stderr).strip().splitlines()[:10])
+    return cmd, p.returncode, recap.strip()
+
+
+def report(path, text):
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(text + "\n")
+
+
+def count_incidents(path):
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as f:
+        return len(re.findall(r"^## Incident #", f.read(), re.M))
+
+
 def main():
     policy = load_policy()
     xyz = policy["npm_xyz"]
     interval = policy["guardian"]["poll_interval"]
+    max_attempts = policy["guardian"]["max_heal_attempts"]
     devices = load_inventory()
 
     csv_path = f"monitoring_log_{xyz}.csv"
+    report_path = f"incident_report_{xyz}.md"
     if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
         with open(csv_path, "w", newline="", encoding="utf-8") as f:
             csv.writer(f).writerow(CSV_COLUMNS)
+    if not os.path.exists(report_path):
+        report(report_path, f"# Incident Report - GUARDIAN-{xyz}\n")
 
-    print(f"[GUARDIAN-{xyz}] monitoring {', '.join(d['name'] for d in devices)} every {interval}s")
-
+    incident_no = count_incidents(report_path)
+    incident = None
     cycle = 0
+    names = ", ".join(d["name"] for d in devices)
+    print(f"[GUARDIAN-{xyz}] monitoring {names} every {interval}s")
+
     try:
         while True:
             cycle += 1
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cycle_start = datetime.now()
+            ts = cycle_start.strftime("%Y-%m-%d %H:%M:%S")
             print(f"[{ts}] === cycle {cycle} ===")
+
             results, elapsed = poll_all(devices, policy)
             rows = flatten(results, policy)
+            drift = [r for r in rows if r["status"] == "DRIFT"]
+            unreachable = [r["name"] for r in results if r["error"]]
 
             for r in rows:
                 if r["status"] == "COMPLIANT":
@@ -204,12 +244,65 @@ def main():
                     print(f"  [UNREACHABLE] {r['name']}: {r['error']}")
             print(f"  polled {len(devices)} devices in {elapsed:.1f}s")
 
+            actions = {}
+
+            if drift:
+                if incident is None:
+                    incident_no += 1
+                    incident = {"id": incident_no, "start": cycle_start,
+                                "attempts": 0, "escalated": False,
+                                "keys": set()}
+                    lines = [f"## Incident #{incident_no} - detected {ts}",
+                             "| Device | Code | Item | Actual |",
+                             "|---|---|---|---|"]
+                    for r in drift:
+                        lines.append(f"| {r['device']} | {r['code']} | "
+                                     f"{r['item']} | {r['actual']} |")
+                    report(report_path, "\n".join(lines) + "\n")
+                    incident["keys"] |= {(r["device"], r["code"]) for r in drift}
+
+
+                if incident["attempts"] < max_attempts:
+                    incident["attempts"] += 1
+                    n = incident["attempts"]
+                    hosts = sorted({r["device"] for r in drift})
+                    limit = ",".join(hosts)
+                    print(f"  [AUTO-HEAL] attempt {n}/{max_attempts}: "
+                          f"{PLAYBOOK} --limit {limit}")
+                    cmd, rc, recap = run_ansible(hosts)
+                    for line in recap.splitlines():
+                        print("    " + line)
+                    report(report_path, f"### Remediation attempt {n}")
+                    report(report_path, " ".join(cmd) + f" -> exit {rc}")
+                    report(report_path, "```\n" + recap + "\n```\n")
+                    action = "TRIGGER_ANSIBLE"
+                else:
+                    print("  [ESCALATE] auto-heal limit reached, waiting for human")
+                    if not incident["escalated"]:
+                        incident["escalated"] = True
+                        report(report_path, f"### Escalation ({ts})")
+                        report(report_path, f"Still drifting after {max_attempts} "
+                                            "remediation attempts.\n")
+                    action = "ESCALATE_HUMAN"
+                for r in drift:
+                    actions[(r["device"], r["code"])] = action
+            elif incident is not None and not unreachable:
+                ttr = round((cycle_start - incident["start"]).total_seconds())
+                print(f"  [RECOVERED] incident #{incident['id']} closed, "
+                      f"time to recover {ttr}s")
+                report(report_path, f"### Verified recovered ({ts})")
+                report(report_path, f"Time to recover: {ttr} s after "
+                                    f"{incident['attempts']} attempt(s).\n")
+                for key in incident["keys"]:
+                    actions[key] = "VERIFIED_RECOVERED"
+                incident = None
 
             with open(csv_path, "a", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 for r in rows:
+                    act = actions.get((r["device"], r["code"]), "NONE")
                     w.writerow([ts, cycle, r["device"], r["code"], r["item"],
-                                r["expected"], r["actual"], r["status"], "NONE"])
+                                r["expected"], r["actual"], r["status"], act])
             time.sleep(interval)
     except KeyboardInterrupt:
         print("\n[GUARDIAN] stopped by user")
